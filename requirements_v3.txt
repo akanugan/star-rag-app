@@ -1,0 +1,16 @@
+streamlit
+chromadb
+sentence-transformers
+langchain
+langchain-core
+langchain-community
+langchain-groq
+langchain-openai
+langchain-anthropic
+langchain-mistralai
+torch
+docling
+numpy
+pandas
+pydantic
+protobuf
