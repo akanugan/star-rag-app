@@ -87,7 +87,7 @@ class STARDocumentRAG:
         If the database directory exists and is populated, it loads it.
         Otherwise, it ingests documents from self.data_path.
         """
-        self.client = chromadb.PersistentClient(path=self.vector_db_path)
+        self.client = chromadb.Client()
         print(f"--- INFO: Initialized ChromaDB client at: {self.vector_db_path} ---")
 
         # Try to get existing collection.
@@ -150,10 +150,12 @@ class STARDocumentRAG:
             print(f"--- ERROR: No supported documents found in {self.data_path}. ---")
             return
 
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000, chunk_overlap=200, separators=["\n\n", "\n", ".", "!", "?", ",", " ", ""]
+        self.text_splitter = RecursiveCharacterTextSplitter(
+            chunk_size=2000,  # larger chunks
+            chunk_overlap=100,  # less overlap
+            separators=["\n\n", "\n", ".", "!", "?", ",", " ", ""]
         )
-        chunks = text_splitter.split_documents(documents)
+        chunks = self.text_splitter.split_documents(documents)
         print(f"--- INFO: Split {len(documents)} documents into {len(chunks)} chunks. ---")
 
         # Add chunks to the collection
@@ -172,11 +174,13 @@ class STARDocumentRAG:
                 docs_content = [chunk.page_content for chunk in chunks]
                 metadatas = [chunk.metadata for chunk in chunks]
 
-                self.collection.add(
-                    documents=docs_content,
-                    metadatas=metadatas,
-                    ids=ids
-                )
+                batch_size = 32  # smaller batches if memory is tight
+                for i in range(0, len(docs_content), batch_size):
+                    self.collection.add(
+                        documents=docs_content[i:i+batch_size],
+                        metadatas=metadatas[i:i+batch_size],
+                        ids=ids[i:i+batch_size]
+                    )
                 self.client.persist() # Ensure changes are written to disk
                 st.success(f"Vector store built with {self.collection.count()} documents!")
                 print(f"--- INFO: Vector store built with {self.collection.count()} documents. ---")
@@ -333,7 +337,7 @@ class STARDocumentRAG:
                 st.success("Vector store cleared successfully (on this instance). Will rebuild from source documents on next run.")
                 print(f"--- INFO: Vector store directory '{self.vector_db_path}' cleared. ---")
                 # Re-initialize collection after clearing
-                self.client = chromadb.PersistentClient(path=self.vector_db_path)
+                self.client = chromadb.Client()
                 self.collection = self.client.create_collection(self.collection_name)
             except Exception as e:
                 st.error(f"Error clearing vector store directory: {e}")
