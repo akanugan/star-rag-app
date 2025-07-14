@@ -22,10 +22,10 @@ from docling.document_converter import DocumentConverter
 # --- IMPORTS FOR MULTIPLE LLM PROVIDERS ---
 # Note: You need to install these packages via pip if you haven't already:
 # pip install langchain-groq langchain-openai langchain-anthropic langchain-mistralai
-from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
 from langchain_anthropic import ChatAnthropic
 from langchain_mistralai import ChatMistralAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 # ---------------------------------------------
 
 
@@ -65,7 +65,8 @@ class STARDocumentRAG:
         if 'embedder' not in st.session_state:
             print("--- INFO: Loading embedding model (all-MiniLM-L6-v2)... ---")
             with st.spinner("Loading embedding model..."):
-                st.session_state.embedder = SentenceTransformer('all-MiniLM-L6-v2')
+                from sentence_transformers import SentenceTransformer
+                st.session_state.embedder = SentenceTransformer('all-MiniLM-L6-v2', device='cpu')
             print("--- INFO: Embedding model loaded. ---")
 
         self.embedder = st.session_state.embedder
@@ -250,42 +251,22 @@ class STARDocumentRAG:
             return "GENERAL" # Default if no specific subsystem is identified
 
 
-def initialize_llm_client(provider_name: str, api_keys: dict, model_name: str):
-    """
-    Initialize the LLM client based on the selected provider and model.
-    `api_keys` is a dictionary containing API keys for different providers.
-    """
-    temperature = 0.3 # Fixed temperature as per your provided code
-    if provider_name == "Groq":
-        groq_api_key = api_keys.get('groq_api_key') or os.getenv('GROQ_API_KEY')
-        if groq_api_key:
-            return ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
-        else:
-            st.error("Groq API Key not found. Please provide it in the sidebar.")
-            return None
-    elif provider_name == "OpenAI":
-        openai_api_key = api_keys.get('openai_api_key') or os.getenv('OPENAI_API_KEY')
-        if openai_api_key:
-            return ChatOpenAI(openai_api_key=openai_api_key, model_name=model_name, temperature=temperature)
-        else:
-            st.error("OpenAI API Key not found. Please provide it in the sidebar.")
-            return None
+def initialize_llm_client(provider_name: str, api_key: str, model_name: str, temperature: float = 0.3):
+    if provider_name == "OpenAI":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(openai_api_key=api_key, model_name=model_name, temperature=temperature)
     elif provider_name == "Anthropic":
-        anthropic_api_key = api_keys.get('anthropic_api_key') or os.getenv('ANTHROPIC_API_KEY')
-        if anthropic_api_key:
-            return ChatAnthropic(anthropic_api_key=anthropic_api_key, model_name=model_name, temperature=temperature)
-        else:
-            st.error("Anthropic API Key not found. Please provide it in the sidebar.")
-            return None
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(anthropic_api_key=api_key, model_name=model_name, temperature=temperature)
     elif provider_name == "Mistral AI":
-        mistral_api_key = api_keys.get('mistral_api_key') or os.getenv('MISTRAL_API_KEY')
-        if mistral_api_key:
-            return ChatMistralAI(mistral_api_key=mistral_api_key, model_name=model_name, temperature=temperature)
-        else:
-            st.error("Mistral AI API Key not found. Please provide it in the sidebar.")
-            return None
+        from langchain_mistralai import ChatMistralAI
+        return ChatMistralAI(mistral_api_key=api_key, model_name=model_name, temperature=temperature)
+    elif provider_name == "Google Gemini":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        # Google Gemini uses GOOGLE_API_KEY env var, not direct param
+        os.environ["GOOGLE_API_KEY"] = api_key
+        return ChatGoogleGenerativeAI(model=model_name, temperature=temperature)
     else:
-        st.error(f"LLM provider '{provider_name}' not supported.")
         return None
 
 def generate_response(llm_client, query: str, context_chunks: list[dict]):
@@ -341,20 +322,20 @@ def main():
 
         llm_provider = st.selectbox(
             "Select LLM Provider",
-            ["Groq", "OpenAI", "Anthropic", "Mistral AI"]
+            ["OpenAI", "Anthropic", "Mistral AI", "Google Gemini"]
         )
         st.session_state.llm_provider = llm_provider
 
         # Define available models based on selected provider
         available_models = []
-        if llm_provider == "Groq":
-            available_models = ["mixtral-8x7b-32768", "llama3-8b-8192", "llama3-70b-8192"]
-        elif llm_provider == "OpenAI":
-            available_models = ["gpt-3.5-turbo", "gpt-4o-mini", "gpt-4o", "gpt-4-turbo"] # Added gpt-4o-mini as a common option
+        if llm_provider == "OpenAI":
+            available_models = ["gpt-4o", "gpt-4-turbo", "gpt-4o-mini", "gpt-3.5-turbo"]
         elif llm_provider == "Anthropic":
-            available_models = ["claude-3-haiku-20240307", "claude-3-sonnet-20240229", "claude-3-opus-20240229"] # Ordered by cost/capability
+            available_models = ["claude-3-opus-20240229", "claude-3-sonnet-20240229", "claude-3-haiku-20240307"]
         elif llm_provider == "Mistral AI":
-            available_models = ["mistral-7b-instruct", "mistral-small-latest", "mistral-large-latest"] # Ordered by cost/capability
+            available_models = ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]
+        elif llm_provider == "Google Gemini":
+            available_models = ["gemini-2.0-flash", "gemini-2.5-pro-preview-03-25", "gemini-2.5-flash-preview-04-17"]
 
         selected_model = st.selectbox(
             "Select Model",
@@ -369,39 +350,32 @@ def main():
         api_keys = {}
         # Using st.session_state to persist API keys across reruns, as text_input doesn't retain its value automatically on every rerun.
         # This keeps the entered key visible and usable.
-        if llm_provider == "Groq":
-            api_keys['groq_api_key'] = st.text_input(
-                "Groq API Key", type="password",
-                value=st.session_state.get('groq_api_key', ''), # Retrieve from session state
-                help="Get your free API key from https://console.groq.com/"
-            )
-            st.session_state.groq_api_key = api_keys['groq_api_key']
-            # Validate Groq API Key
-            if api_keys['groq_api_key']:
-                try:
-                    from langchain_groq import ChatGroq
-                    # Make a minimal test call
-                    client = ChatGroq(groq_api_key=api_keys['groq_api_key'], model_name="mixtral-8x7b-32768")
-                    _ = client.invoke(input="Hello", max_tokens=1)
-                    st.success("Groq API key is valid.")
-                except Exception as e:
-                    st.error(f"Groq API key invalid or not working: {e}")
-        elif llm_provider == "OpenAI":
+        if llm_provider == "OpenAI":
             api_keys['openai_api_key'] = st.text_input(
                 "OpenAI API Key", type="password",
                 value=st.session_state.get('openai_api_key', ''),
                 help="Get your API key from https://platform.openai.com/account/api-keys"
             )
             st.session_state.openai_api_key = api_keys['openai_api_key']
-            # Validate OpenAI API Key
-            if api_keys['openai_api_key']:
-                try:
-                    import openai
-                    openai.api_key = api_keys['openai_api_key']
-                    openai.Model.list()
+
+            # Only validate if the key changed or not validated yet
+            if 'openai_key_valid' not in st.session_state or st.session_state.get('last_validated_key', '') != api_keys['openai_api_key']:
+                st.session_state.openai_key_valid = False
+                if api_keys['openai_api_key']:
+                    try:
+                        import openai
+                        openai.api_key = api_keys['openai_api_key']
+                        openai.models.list()
+                        st.success("OpenAI API key is valid.")
+                        st.session_state.openai_key_valid = True
+                    except Exception as e:
+                        st.error(f"OpenAI API key invalid or not working: {e}")
+                st.session_state.last_validated_key = api_keys['openai_api_key']
+            else:
+                if st.session_state.openai_key_valid:
                     st.success("OpenAI API key is valid.")
-                except Exception as e:
-                    st.error(f"OpenAI API key invalid or not working: {e}")
+                else:
+                    st.warning("You can still use the rest of the app, but OpenAI features will not work until a valid API key is provided.")
         elif llm_provider == "Anthropic":
             api_keys['anthropic_api_key'] = st.text_input(
                 "Anthropic API Key", type="password",
@@ -437,10 +411,28 @@ def main():
                         st.error(f"Mistral AI API key invalid or not working: {resp.text}")
                 except Exception as e:
                     st.error(f"Mistral AI API key invalid or not working: {e}")
+        elif llm_provider == "Google Gemini":
+            api_keys['google_api_key'] = st.text_input(
+                "Google Gemini API Key", type="password",
+                value=st.session_state.get('google_api_key', ''),
+                help="Get your API key from https://makersuite.google.com/app/apikey"
+            )
+            st.session_state.google_api_key = api_keys['google_api_key']
+            # Validate Google Gemini API Key
+            if api_keys['google_api_key']:
+                try:
+                    import os
+                    os.environ["GOOGLE_API_KEY"] = api_keys['google_api_key']
+                    from langchain_google_genai import ChatGoogleGenerativeAI
+                    llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash", temperature=0.3)
+                    _ = llm.invoke(input="Hello", max_tokens=1)
+                    st.success("Google Gemini API key is valid.")
+                except Exception as e:
+                    st.error(f"Google Gemini API key invalid or not working: {e}")
 
         st.divider()
 
-        st.header("📚 Document Management")
+        st.header("Document Management")
 
         # Reload Documents from Directory (Clear & Re-ingest)
         if st.button("Reload Documents from Directory (Clear & Re-ingest)"):
@@ -475,7 +467,7 @@ def main():
 
         st.divider()
 
-        st.header("📊 Database Info")
+        st.header("Database Info")
         stats = st.session_state.rag_system.get_stats()
         st.metric("Total Document Chunks", stats['total_chunks'])
 
@@ -484,24 +476,43 @@ def main():
             st.session_state.chat_history = []
             st.rerun() # Changed from experimental_rerun()
 
-        st.header("🔍 Search Settings")
+        st.header("Search Settings")
 
         num_results = st.slider("Number of results to retrieve", 1, 10, 5)
         st.session_state.num_results = num_results # Store in session state
 
-    st.header("💬 Use this for high level run control questions but DOUBLE CHECK with the manual")
+    st.header("Use this app for basic level run control questions but DOUBLE CHECK with the manual")
 
     # Get API keys from session state for initialization
     current_api_keys = {
-        'groq_api_key': st.session_state.get('groq_api_key'),
         'openai_api_key': st.session_state.get('openai_api_key'),
         'anthropic_api_key': st.session_state.get('anthropic_api_key'),
         'mistral_api_key': st.session_state.get('mistral_api_key'),
+        'google_api_key': st.session_state.get('google_api_key'),
     }
-    # Pass the selected model_name to initialize_llm_client
-    llm_client = initialize_llm_client(st.session_state.llm_provider, current_api_keys, st.session_state.selected_model)
 
-    if not llm_client:
+    # Select the correct key based on provider
+    provider_key_map = {
+        "OpenAI": current_api_keys['openai_api_key'],
+        "Anthropic": current_api_keys['anthropic_api_key'],
+        "Mistral AI": current_api_keys['mistral_api_key'],
+        "Google Gemini": current_api_keys['google_api_key'],
+    }
+    selected_api_key = provider_key_map.get(st.session_state.llm_provider, "")
+
+    # Set environment variable for OpenAI as fallback
+    import os
+    if st.session_state.llm_provider == "OpenAI" and selected_api_key:
+        os.environ["OPENAI_API_KEY"] = selected_api_key
+
+    llm_client = None
+    if selected_api_key:
+        llm_client = initialize_llm_client(
+            st.session_state.llm_provider,
+            selected_api_key,
+            st.session_state.selected_model
+        )
+    else:
         st.warning(f"⚠️ Please enter the API key for {st.session_state.llm_provider} in the sidebar to start chatting.")
 
     # Check if documents are loaded only if the RAG system is initialized
