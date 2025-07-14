@@ -257,10 +257,12 @@ def main():
         st.session_state.selected_model = selected_model
         api_keys = {}
         # Only show Google Gemini API key input
+        st.markdown('[How to get your API key](https://makersuite.google.com/app/apikey){:target="_blank"}', unsafe_allow_html=True)
+        st.caption('1. Click the link above. 2. Sign in with your Google account. 3. Click "Create API key". 4. Copy and paste it below.')
         api_keys['google_api_key'] = st.text_input(
             "Google Gemini API Key", type="password",
             value=st.session_state.get('google_api_key', ''),
-            help="Get your API key from https://makersuite.google.com/app/apikey"
+            help="Paste your API key here. Need help? Click the link above."
         )
         st.session_state.google_api_key = api_keys['google_api_key']
         if api_keys['google_api_key']:
