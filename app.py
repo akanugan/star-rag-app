@@ -17,9 +17,9 @@ from langchain.docstore.document import Document
 import uuid
 import time
 from docling.document_converter import DocumentConverter
-from langchain_openai import ChatOpenAI
-from langchain_anthropic import ChatAnthropic
-from langchain_mistralai import ChatMistralAI
+# from langchain_openai import ChatOpenAI
+# from langchain_anthropic import ChatAnthropic
+# from langchain_mistralai import ChatMistralAI
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 try:
@@ -241,20 +241,13 @@ def main():
     st.markdown("*Ask about the STAR detector run control system or any alarm response*")
     with st.sidebar:
         st.header("🔧 Configuration")
+        # Only show Google Gemini as the provider
         llm_provider = st.selectbox(
             "Select LLM Provider",
-            ["OpenAI", "Anthropic", "Mistral AI", "Google Gemini"]
+            ["Google Gemini"]
         )
         st.session_state.llm_provider = llm_provider
-        available_models = []
-        if llm_provider == "OpenAI":
-            available_models = ["gpt-4o", "gpt-4-turbo", "gpt-4o-mini", "gpt-3.5-turbo"]
-        elif llm_provider == "Anthropic":
-            available_models = ["claude-3-opus-20240229", "claude-3-sonnet-20240229", "claude-3-haiku-20240307"]
-        elif llm_provider == "Mistral AI":
-            available_models = ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]
-        elif llm_provider == "Google Gemini":
-            available_models = ["gemini-2.0-flash", "gemini-2.5-pro-preview-03-25", "gemini-2.5-flash-preview-04-17"]
+        available_models = ["gemini-2.0-flash", "gemini-2.5-pro-preview-03-25", "gemini-2.5-flash-preview-04-17"]
         selected_model = st.selectbox(
             "Select Model",
             options=available_models,
@@ -263,80 +256,23 @@ def main():
         )
         st.session_state.selected_model = selected_model
         api_keys = {}
-        if llm_provider == "OpenAI":
-            api_keys['openai_api_key'] = st.text_input(
-                "OpenAI API Key", type="password",
-                value=st.session_state.get('openai_api_key', ''),
-                help="Get your API key from https://platform.openai.com/account/api-keys"
-            )
-            st.session_state.openai_api_key = api_keys['openai_api_key']
-            if 'openai_key_valid' not in st.session_state or st.session_state.get('last_validated_key', '') != api_keys['openai_api_key']:
-                st.session_state.openai_key_valid = False
-                if api_keys['openai_api_key']:
-                    try:
-                        import openai
-                        openai.api_key = api_keys['openai_api_key']
-                        openai.models.list()
-                        st.success("OpenAI API key is valid.")
-                        st.session_state.openai_key_valid = True
-                    except Exception as e:
-                        st.error(f"OpenAI API key invalid or not working: {e}")
-                st.session_state.last_validated_key = api_keys['openai_api_key']
-            else:
-                if st.session_state.openai_key_valid:
-                    st.success("OpenAI API key is valid.")
-                else:
-                    st.warning("You can still use the rest of the app, but OpenAI features will not work until a valid API key is provided.")
-        elif llm_provider == "Anthropic":
-            api_keys['anthropic_api_key'] = st.text_input(
-                "Anthropic API Key", type="password",
-                value=st.session_state.get('anthropic_api_key', ''),
-                help="Get your API key from https://console.anthropic.com/settings/keys"
-            )
-            st.session_state.anthropic_api_key = api_keys['anthropic_api_key']
-            if api_keys['anthropic_api_key']:
-                try:
-                    import anthropic
-                    client = anthropic.Anthropic(api_key=api_keys['anthropic_api_key'])
-                    _ = client.messages.create(model="claude-3-haiku-20240307", max_tokens=1, messages=[{"role": "user", "content": "Hello"}])
-                    st.success("Anthropic API key is valid.")
-                except Exception as e:
-                    st.error(f"Anthropic API key invalid or not working: {e}")
-        elif llm_provider == "Mistral AI":
-            api_keys['mistral_api_key'] = st.text_input(
-                "Mistral AI API Key", type="password",
-                value=st.session_state.get('mistral_api_key', ''),
-                help="Get your API key from https://console.mistral.ai/api-keys/"
-            )
-            st.session_state.mistral_api_key = api_keys['mistral_api_key']
-            if api_keys['mistral_api_key']:
-                try:
-                    import requests
-                    headers = {"Authorization": f"Bearer {api_keys['mistral_api_key']}"}
-                    resp = requests.get("https://api.mistral.ai/v1/models", headers=headers, timeout=10)
-                    if resp.status_code == 200:
-                        st.success("Mistral AI API key is valid.")
-                    else:
-                        st.error(f"Mistral AI API key invalid or not working: {resp.text}")
-                except Exception as e:
-                    st.error(f"Mistral AI API key invalid or not working: {e}")
-        elif llm_provider == "Google Gemini":
-            api_keys['google_api_key'] = st.text_input(
-                "Google Gemini API Key", type="password",
-                value=st.session_state.get('google_api_key', ''),
-                help="Get your API key from https://makersuite.google.com/app/apikey"
-            )
-            st.session_state.google_api_key = api_keys['google_api_key']
-            if api_keys['google_api_key']:
-                try:
-                    import os
-                    os.environ["GOOGLE_API_KEY"] = api_keys['google_api_key']
-                    from langchain_google_genai import ChatGoogleGenerativeAI
-                    llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash", temperature=0.3)
-                    _ = llm.invoke(input="Hello", max_tokens=1)
-                    st.success("Google Gemini API key is valid.")
-                except Exception as e:
-                    st.error(f"Google Gemini API key invalid or not working: {e}")
+        # Only show Google Gemini API key input
+        api_keys['google_api_key'] = st.text_input(
+            "Google Gemini API Key", type="password",
+            value=st.session_state.get('google_api_key', ''),
+            help="Get your API key from https://makersuite.google.com/app/apikey"
+        )
+        st.session_state.google_api_key = api_keys['google_api_key']
+        if api_keys['google_api_key']:
+            try:
+                import os
+                os.environ["GOOGLE_API_KEY"] = api_keys['google_api_key']
+                from langchain_google_genai import ChatGoogleGenerativeAI
+                llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash", temperature=0.3)
+                _ = llm.invoke(input="Hello", max_tokens=1)
+                st.success("Google Gemini API key is valid.")
+            except Exception as e:
+                st.error(f"Google Gemini API key invalid or not working: {e}")
         st.divider()
         st.header("Document Management")
         if st.button("Reload Documents from Directory (Clear & Re-ingest)"):
@@ -368,30 +304,23 @@ def main():
         st.session_state.num_results = num_results
     st.header("Use this app for basic level run control questions but DOUBLE CHECK with the manual")
     current_api_keys = {
-        'openai_api_key': st.session_state.get('openai_api_key'),
-        'anthropic_api_key': st.session_state.get('anthropic_api_key'),
-        'mistral_api_key': st.session_state.get('mistral_api_key'),
         'google_api_key': st.session_state.get('google_api_key'),
     }
     provider_key_map = {
-        "OpenAI": current_api_keys['openai_api_key'],
-        "Anthropic": current_api_keys['anthropic_api_key'],
-        "Mistral AI": current_api_keys['mistral_api_key'],
         "Google Gemini": current_api_keys['google_api_key'],
     }
     selected_api_key = provider_key_map.get(st.session_state.llm_provider, "")
     import os
-    if st.session_state.llm_provider == "OpenAI" and selected_api_key:
-        os.environ["OPENAI_API_KEY"] = selected_api_key
+    if st.session_state.llm_provider == "Google Gemini" and selected_api_key:
+        os.environ["GOOGLE_API_KEY"] = selected_api_key
     llm_client = None
     if selected_api_key:
-        llm_client = initialize_llm_client(
-            st.session_state.llm_provider,
-            selected_api_key,
-            st.session_state.selected_model
+        llm_client = ChatGoogleGenerativeAI(
+            model=st.session_state.selected_model,
+            temperature=0.3
         )
     else:
-        st.warning(f"⚠️ Please enter the API key for {st.session_state.llm_provider} in the sidebar to start chatting.")
+        st.warning(f"⚠️ Please enter the API key for Google Gemini in the sidebar to start chatting.")
     if 'rag_system' in st.session_state and st.session_state.rag_system.get_stats()['total_chunks'] == 0:
         st.warning(
             "⚠️ No documents processed yet. "
