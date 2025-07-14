@@ -1,6 +1,11 @@
 import warnings
 warnings.filterwarnings("ignore", message="'pin_memory' argument is set as true but not supported on MPS now, then device pinned memory won't be used.")
-
+try:
+    import pysqlite3
+    import sys
+    sys.modules["sqlite3"] = pysqlite3
+except ImportError:
+    pass
 import os
 import sys
 import streamlit as st
