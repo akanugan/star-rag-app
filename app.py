@@ -17,6 +17,13 @@ from langchain_anthropic import ChatAnthropic
 from langchain_mistralai import ChatMistralAI
 from langchain_google_genai import ChatGoogleGenerativeAI
 
+try:
+    import pysqlite3
+    import sys
+    sys.modules["sqlite3"] = pysqlite3
+except ImportError:
+    pass
+
 st.set_page_config(
     page_title="STAR Detector Run Control AI Assistant",
     page_icon="⭐⭐⭐⭐",

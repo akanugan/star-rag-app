@@ -5,6 +5,7 @@ langchain==0.2.6
 langchain-core==0.2.30
 langchain-community==0.2.6
 torch==2.7.1
+pysqlite3-binary
 docling==2.37.0
 numpy==1.26.4
 pandas==2.2.2
