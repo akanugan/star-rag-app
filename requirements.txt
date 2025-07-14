@@ -13,3 +13,7 @@ protobuf==3.20.3
 requests
 python-dotenv
 pysqlite3-binary
+langchain-openai==0.1.8
+langchain-anthropic==0.1.8
+langchain-mistralai==0.1.8
+langchain-google-genai==0.1.8
