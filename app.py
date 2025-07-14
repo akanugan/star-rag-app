@@ -269,7 +269,7 @@ def main():
                 os.environ["GOOGLE_API_KEY"] = api_keys['google_api_key']
                 from langchain_google_genai import ChatGoogleGenerativeAI
                 llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash", temperature=0.3)
-                _ = llm.invoke(input="Hello", max_tokens=1)
+                _ = llm.invoke(input="Hello")
                 st.success("Google Gemini API key is valid.")
             except Exception as e:
                 st.error(f"Google Gemini API key invalid or not working: {e}")
