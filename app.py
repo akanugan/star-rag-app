@@ -96,7 +96,8 @@ class STARDocumentRAG:
             return []
 
     def load_documents_from_directory(self):
-        print(f"--- INFO: Starting load_documents_from_directory from {self.doc_dir} ---")
+        # Comment out INFO prints in load_documents_from_directory
+        # print(f"--- INFO: Starting load_documents_from_directory from {self.doc_dir} ---")
         if not self.doc_dir.exists():
             st.warning(f"Document directory '{self.doc_dir}' does not exist. Please create it and place your documents inside.")
             print(f"--- WARNING: Document directory {self.doc_dir} does not exist. ---")
@@ -106,25 +107,25 @@ class STARDocumentRAG:
         supported_extensions = ['.pdf', '.txt', '.md', '.docx', '.xlsx', '.html']
         found_files = [f for f in self.doc_dir.iterdir() if f.is_file() and f.suffix.lower() in supported_extensions]
         if not found_files:
-            print(f"--- WARNING: No supported files found in directory {self.doc_dir}. ---")
+            # print(f"--- WARNING: No supported files found in directory {self.doc_dir}. ---")
             st.warning(f"No supported documents found in directory '{self.doc_dir}'.")
             return 0
         for file_path in found_files:
-            print(f"--- INFO: Found supported file: {file_path.name} ---")
+            # print(f"--- INFO: Found supported file: {file_path.name} ---")
             documents = self._process_file_with_docling(str(file_path), file_path.name)
             if documents:
-                print(f"--- INFO: Docling returned {len(documents)} document(s) for {file_path.name}. Splitting into chunks... ---")
+                # print(f"--- INFO: Docling returned {len(documents)} document(s) for {file_path.name}. Splitting into chunks... ---")
                 chunks = self.text_splitter.split_documents(documents)
-                print(f"--- INFO: Split {file_path.name} into {len(chunks)} chunks. ---")
+                # print(f"--- INFO: Split {file_path.name} into {len(chunks)} chunks. ---")
                 all_chunks.extend(chunks)
                 processed_count += 1
             else:
                 print(f"--- WARNING: No LangChain Documents returned from Docling for {file_path.name}. ---")
         if all_chunks:
-            print(f"--- INFO: All files processed. Total chunks to store: {len(all_chunks)}. Storing chunks... ---")
+            # print(f"--- INFO: All files processed. Total chunks to store: {len(all_chunks)}. Storing chunks... ---")
             self._store_chunks(all_chunks)
             st.success(f"Successfully processed {len(all_chunks)} document chunks from {processed_count} files in '{self.doc_dir}' using Docling!")
-            print(f"--- INFO: Document loading complete. {len(all_chunks)} chunks stored. ---")
+            # print(f"--- INFO: Document loading complete. {len(all_chunks)} chunks stored. ---")
         elif processed_count > 0:
             st.warning(f"Processed {processed_count} files from '{self.doc_dir}', but no chunks were extracted (possibly due to empty files or very small content).")
             print(f"--- WARNING: Processed files, but no chunks extracted. ---")
@@ -275,6 +276,12 @@ def main():
                 st.success("Google Gemini API key is valid.")
             except Exception as e:
                 st.error(f"Google Gemini API key invalid or not working: {e}")
+        # Add temperature slider for LLM creativity
+        temperature = st.slider(
+            "LLM Temperature (higher = more creative, lower = more focused on manual)",
+            min_value=0.0, max_value=1.0, value=0.3, step=0.05
+        )
+        st.session_state.temperature = temperature
         st.divider()
         st.header("Document Management")
         if st.button("Reload Documents from Directory (Clear & Re-ingest)"):
@@ -319,7 +326,7 @@ def main():
     if selected_api_key:
         llm_client = ChatGoogleGenerativeAI(
             model=st.session_state.selected_model,
-            temperature=0.3
+            temperature=st.session_state.temperature
         )
     else:
         st.warning(f"⚠️ Please enter the API key for Google Gemini in the sidebar to start chatting.")
