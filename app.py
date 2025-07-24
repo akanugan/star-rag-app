@@ -1,11 +1,14 @@
 import warnings
 warnings.filterwarnings("ignore", message="'pin_memory' argument is set as true but not supported on MPS now, then device pinned memory won't be used.")
+
+# Optimize sqlite3 import - only do once
 try:
     import pysqlite3
     import sys
     sys.modules["sqlite3"] = pysqlite3
 except ImportError:
     pass
+
 import os
 import sys
 import streamlit as st
@@ -16,19 +19,14 @@ from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain.docstore.document import Document
 import uuid
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
+from typing import List, Dict, Optional
+import gc
 from docling.document_converter import DocumentConverter
-# from langchain_openai import ChatOpenAI
-# from langchain_anthropic import ChatAnthropic
-# from langchain_mistralai import ChatMistralAI
 from langchain_google_genai import ChatGoogleGenerativeAI
 
-try:
-    import pysqlite3
-    import sys
-    sys.modules["sqlite3"] = pysqlite3
-except ImportError:
-    pass
-
+# Configure page once
 st.set_page_config(
     page_title="STAR Detector Run Control AI Assistant",
     page_icon="⭐⭐⭐⭐",
@@ -38,48 +36,50 @@ st.set_page_config(
 
 class STARDocumentRAG:
     def __init__(self, db_path: str, doc_dir: str):
-        print(f"--- INFO: Initializing ChromaDB at local path: {db_path} ---")
         self.client = chromadb.PersistentClient(path=db_path)
         self.collection_name = "star_detector_docs"
+        
+        # Initialize collection
         try:
             self.collection = self.client.create_collection(self.collection_name)
-            print(f"--- INFO: Created new ChromaDB collection: {self.collection_name} ---")
-        except Exception as e:
-            print(f"--- INFO: Collection '{self.collection_name}' already exists or error accessing: {e}. Attempting to get existing. ---")
+        except Exception:
             self.collection = self.client.get_collection(self.collection_name)
+        
+        # Initialize embedding model with caching
         if 'embedder' not in st.session_state:
-            print("--- INFO: Loading embedding model (all-MiniLM-L6-v2)... ---")
             with st.spinner("Loading embedding model..."):
                 st.session_state.embedder = SentenceTransformer('all-MiniLM-L6-v2', device='cpu')
-            print("--- INFO: Embedding model loaded. ---")
         self.embedder = st.session_state.embedder
+        
+        # Optimize text splitter settings for better performance
         self.text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=200,
-            separators=["\n\n", "\n", ".", "!", "?", ",", " ", ""]
+            chunk_size=800,  # Reduced for faster processing
+            chunk_overlap=100,  # Reduced overlap
+            separators=["\n\n", "\n", ".", "!", "?"]  # Fewer separators
         )
         self.doc_dir = Path(doc_dir)
-        print("--- INFO: Initializing Docling DocumentConverter... ---")
-        self.docling_converter = DocumentConverter()
-        print("--- INFO: Docling DocumentConverter initialized. ---")
+        
+        # Cache DocumentConverter in session state for reuse
+        if 'docling_converter' not in st.session_state:
+            st.session_state.docling_converter = DocumentConverter()
+        self.docling_converter = st.session_state.docling_converter
+        
+        # Load documents if collection is empty
         if self.collection.count() == 0:
-            print(f"--- INFO: ChromaDB collection count is 0. Attempting to load from '{self.doc_dir}'... ---")
-            st.info(f"No documents found in database. Attempting to load from '{self.doc_dir}'...")
+            st.info(f"No documents found in database. Loading from '{self.doc_dir}'...")
             self.load_documents_from_directory()
-        else:
-            print(f"--- INFO: ChromaDB collection already has {self.collection.count()} documents. Skipping initial load from directory. ---")
 
-    def _process_file_with_docling(self, file_path_str: str, original_filename: str) -> list[Document]:
-        print(f"--- INFO: _process_file_with_docling called for: {original_filename} ---")
+    def _process_file_with_docling(self, file_path_str: str, original_filename: str) -> List[Document]:
+        """Process a single file with error handling and optimization"""
         try:
-            print(f"--- INFO: Docling converting {original_filename} ({file_path_str})... ---")
             docling_result = self.docling_converter.convert(file_path_str)
             if not docling_result or not hasattr(docling_result, 'document') or not docling_result.document:
-                print(f"--- WARNING: Docling returned empty or invalid document for {original_filename} ---")
                 return []
-            print(f"--- INFO: Docling conversion complete for {original_filename}. Exporting to Markdown... ---")
+                
             markdown_content = docling_result.document.export_to_markdown()
-            print(f"--- INFO: Markdown export complete for {original_filename}. Content length: {len(markdown_content)} ---")
+            if not markdown_content.strip():  # Skip empty content
+                return []
+                
             lc_document = Document(
                 page_content=markdown_content,
                 metadata={
@@ -88,73 +88,98 @@ class STARDocumentRAG:
                     "subsystem": self._extract_subsystem(original_filename),
                 }
             )
-            print(f"--- INFO: Created LangChain Document for {original_filename}. ---")
             return [lc_document]
         except Exception as e:
-            st.error(f"Error processing {original_filename} with Docling: {e}")
-            print(f"--- ERROR: Docling processing failed for {original_filename}: {e} ---")
+            st.error(f"Error processing {original_filename}: {e}")
             return []
 
-    def load_documents_from_directory(self):
-        # Comment out INFO prints in load_documents_from_directory
-        # print(f"--- INFO: Starting load_documents_from_directory from {self.doc_dir} ---")
+    def load_documents_from_directory(self) -> int:
+        """Load documents with parallel processing and optimized batching"""
         if not self.doc_dir.exists():
-            st.warning(f"Document directory '{self.doc_dir}' does not exist. Please create it and place your documents inside.")
-            print(f"--- WARNING: Document directory {self.doc_dir} does not exist. ---")
+            st.warning(f"Document directory '{self.doc_dir}' does not exist.")
             return 0
-        processed_count = 0
-        all_chunks = []
-        supported_extensions = ['.pdf', '.txt', '.md', '.docx', '.xlsx', '.html']
-        found_files = [f for f in self.doc_dir.iterdir() if f.is_file() and f.suffix.lower() in supported_extensions]
+            
+        supported_extensions = {'.pdf', '.txt', '.md', '.docx', '.xlsx', '.html'}
+        found_files = [f for f in self.doc_dir.iterdir() 
+                      if f.is_file() and f.suffix.lower() in supported_extensions]
+        
         if not found_files:
-            # print(f"--- WARNING: No supported files found in directory {self.doc_dir}. ---")
             st.warning(f"No supported documents found in directory '{self.doc_dir}'.")
             return 0
-        for file_path in found_files:
-            # print(f"--- INFO: Found supported file: {file_path.name} ---")
-            documents = self._process_file_with_docling(str(file_path), file_path.name)
-            if documents:
-                # print(f"--- INFO: Docling returned {len(documents)} document(s) for {file_path.name}. Splitting into chunks... ---")
-                chunks = self.text_splitter.split_documents(documents)
-                # print(f"--- INFO: Split {file_path.name} into {len(chunks)} chunks. ---")
-                all_chunks.extend(chunks)
-                processed_count += 1
-            else:
-                print(f"--- WARNING: No LangChain Documents returned from Docling for {file_path.name}. ---")
+
+        all_chunks = []
+        processed_count = 0
+        
+        # Process files in parallel for better performance
+        with ThreadPoolExecutor(max_workers=3) as executor:  # Limit workers to avoid memory issues
+            future_to_file = {
+                executor.submit(self._process_file_with_docling, str(file_path), file_path.name): file_path 
+                for file_path in found_files
+            }
+            
+            for future in as_completed(future_to_file):
+                file_path = future_to_file[future]
+                try:
+                    documents = future.result()
+                    if documents:
+                        chunks = self.text_splitter.split_documents(documents)
+                        all_chunks.extend(chunks)
+                        processed_count += 1
+                except Exception as e:
+                    st.error(f"Error processing {file_path.name}: {e}")
+
         if all_chunks:
-            # print(f"--- INFO: All files processed. Total chunks to store: {len(all_chunks)}. Storing chunks... ---")
-            self._store_chunks(all_chunks)
-            st.success(f"Successfully processed {len(all_chunks)} document chunks from {processed_count} files in '{self.doc_dir}' using Docling!")
-            # print(f"--- INFO: Document loading complete. {len(all_chunks)} chunks stored. ---")
+            self._store_chunks_optimized(all_chunks)
+            st.success(f"Successfully processed {len(all_chunks)} chunks from {processed_count} files!")
         elif processed_count > 0:
-            st.warning(f"Processed {processed_count} files from '{self.doc_dir}', but no chunks were extracted (possibly due to empty files or very small content).")
-            print(f"--- WARNING: Processed files, but no chunks extracted. ---")
-        else:
-            pass
+            st.warning(f"Processed {processed_count} files but no chunks extracted.")
+            
         return len(all_chunks)
 
-    def _store_chunks(self, chunks: list[Document]):
-        print(f"--- INFO: Starting _store_chunks for {len(chunks)} chunks. ---")
-        texts = [chunk.page_content for chunk in chunks]
-        metadatas = [chunk.metadata for chunk in chunks]
-        ids = [str(uuid.uuid4()) for _ in chunks]
-        print(f"--- INFO: Encoding {len(texts)} texts into embeddings... ---")
-        embeddings = self.embedder.encode(texts).tolist()
-        print(f"--- INFO: Embeddings created. ---")
-        batch_size = 100
-        for i in range(0, len(texts), batch_size):
-            end_idx = min(i + batch_size, len(texts))
-            print(f"--- INFO: Adding batch {i // batch_size + 1} to ChromaDB ({i}-{end_idx})... ---")
-            self.collection.add(
-                documents=texts[i:end_idx],
-                embeddings=embeddings[i:end_idx],
-                metadatas=metadatas[i:end_idx],
-                ids=ids[i:end_idx]
-            )
-            print(f"--- INFO: Batch {i // batch_size + 1} added. ---")
-        print(f"--- INFO: All chunks stored successfully in ChromaDB. Current collection count: {self.collection.count()} ---")
+    def _store_chunks_optimized(self, chunks: List[Document]) -> None:
+        """Optimized chunk storage with better memory management"""
+        if not chunks:
+            return
+            
+        # Process in smaller batches to avoid memory issues
+        batch_size = 50  # Reduced batch size
+        embedding_batch_size = 20  # Even smaller for embeddings
+        
+        for i in range(0, len(chunks), batch_size):
+            batch_chunks = chunks[i:i + batch_size]
+            texts = [chunk.page_content for chunk in batch_chunks]
+            metadatas = [chunk.metadata for chunk in batch_chunks]
+            ids = [str(uuid.uuid4()) for _ in batch_chunks]
+            
+            # Process embeddings in sub-batches
+            all_embeddings = []
+            for j in range(0, len(texts), embedding_batch_size):
+                sub_texts = texts[j:j + embedding_batch_size]
+                sub_embeddings = self.embedder.encode(sub_texts, show_progress_bar=False).tolist()
+                all_embeddings.extend(sub_embeddings)
+                
+                # Force garbage collection to free memory
+                if j % (embedding_batch_size * 2) == 0:
+                    gc.collect()
+            
+            # Store the batch
+            try:
+                self.collection.add(
+                    documents=texts,
+                    embeddings=all_embeddings,
+                    metadatas=metadatas,
+                    ids=ids
+                )
+            except Exception as e:
+                st.error(f"Error storing batch {i//batch_size + 1}: {e}")
+                
+            # Progress indicator for large datasets
+            if len(chunks) > 100:
+                progress = min(100, int((i + batch_size) / len(chunks) * 100))
+                st.progress(progress)
 
-    def search_documents(self, query: str, n_results: int = 5):
+    def search_documents(self, query: str, n_results: int = 5) -> Optional[Dict]:
+        """Optimized document search with error handling"""
         try:
             results = self.collection.query(
                 query_texts=[query],
@@ -166,222 +191,216 @@ class STARDocumentRAG:
             st.error(f"Search error: {e}")
             return None
 
-    def get_stats(self) -> dict:
+    def get_stats(self) -> Dict[str, int]:
+        """Get database statistics with error handling"""
         try:
             count = self.collection.count()
             return {'total_chunks': count}
-        except Exception as e:
-            print(f"--- ERROR: Failed to get ChromaDB stats: {e} ---")
+        except Exception:
             return {'total_chunks': 0}
 
-    def clear_database(self):
-        print("--- INFO: Attempting to clear database... ---")
+    def clear_database(self) -> None:
+        """Clear database with improved error handling"""
         try:
             self.client.delete_collection(name=self.collection_name)
             self.collection = self.client.create_collection(self.collection_name)
             st.success("Database cleared successfully!")
-            print("--- INFO: Database cleared successfully. ---")
+            # Clear any cached data
+            gc.collect()
         except Exception as e:
             st.error(f"Error clearing database: {e}")
-            print(f"--- ERROR: Failed to clear database: {e} ---")
 
+    @lru_cache(maxsize=100)  # Cache subsystem extraction
     def _extract_subsystem(self, filename: str) -> str:
+        """Extract subsystem from filename with caching"""
         filename_lower = filename.lower()
-        if "bemc" in filename_lower:
-            return "BEMC"
-        elif "tpc" in filename_lower:
-            return "TPC"
-        elif "tof" in filename_lower:
-            return "TOF"
-        elif "trigger" in filename_lower or "daq" in filename_lower:
-            return "TRIGGER"
-        else:
-            return "GENERAL"
+        subsystem_map = {
+            "bemc": "BEMC",
+            "tpc": "TPC", 
+            "tof": "TOF",
+            "trigger": "TRIGGER",
+            "daq": "TRIGGER"
+        }
+        
+        for key, value in subsystem_map.items():
+            if key in filename_lower:
+                return value
+        return "GENERAL"
 
-def initialize_llm_client(provider_name: str, api_key: str, model_name: str, temperature: float = 0.3):
-    if provider_name == "OpenAI":
-        from langchain_openai import ChatOpenAI
-        return ChatOpenAI(openai_api_key=api_key, model_name=model_name, temperature=temperature)
-    elif provider_name == "Anthropic":
-        from langchain_anthropic import ChatAnthropic
-        return ChatAnthropic(anthropic_api_key=api_key, model_name=model_name, temperature=temperature)
-    elif provider_name == "Mistral AI":
-        from langchain_mistralai import ChatMistralAI
-        return ChatMistralAI(mistral_api_key=api_key, model_name=model_name, temperature=temperature)
-    elif provider_name == "Google Gemini":
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        os.environ["GOOGLE_API_KEY"] = api_key
-        return ChatGoogleGenerativeAI(model=model_name, temperature=temperature)
-    else:
-        return None
+@lru_cache(maxsize=10)  # Cache LLM clients
+def get_llm_client(model_name: str, temperature: float, api_key: str) -> ChatGoogleGenerativeAI:
+    """Get cached LLM client"""
+    os.environ["GOOGLE_API_KEY"] = api_key
+    return ChatGoogleGenerativeAI(model=model_name, temperature=temperature)
 
-def generate_response(llm_client, query: str, context_chunks: list[dict]):
-    context = "\n\n".join([
-        f"Source: {chunk['metadata']['source_file']}\n{chunk['document']}"
-        for chunk in context_chunks
-    ])
-    prompt = f"""You are an expert assistant for the STAR detector at RHIC. Use the provided documentation context to answer questions accurately and comprehensively.\n\nContext from STAR documentation:\n{context}\n\nQuestion: {query}\n\nInstructions:\n- Answer based primarily on the provided context\n- If the context doesn't contain enough information, say so clearly\n- Include relevant technical details and specifications\n- Mention source documents when referencing specific information\n- Use proper physics and detector terminology\n\nAnswer:"""
+def generate_response_optimized(llm_client, query: str, context_chunks: List[Dict]) -> Optional[str]:
+    """Optimized response generation with better context handling"""
+    if not context_chunks:
+        return "No relevant context found."
+    
+    # Optimize context building - use list comprehension and join
+    context_parts = [
+        f"Source: {chunk['metadata']['source_file']}\n{chunk['document'][:500]}..."  # Limit context length
+        for chunk in context_chunks[:3]  # Limit number of chunks for speed
+    ]
+    context = "\n\n".join(context_parts)
+    
+    # Shorter, more focused prompt for faster processing
+    prompt = f"""Based on STAR detector documentation, answer this question concisely:
+
+Context: {context}
+
+Question: {query}
+
+Answer (be specific and reference sources):"""
+    
     try:
-        response_obj = llm_client.invoke(
-            input=prompt
-        )
+        response_obj = llm_client.invoke(input=prompt)
         return response_obj.content
     except Exception as e:
         st.error(f"Error generating response: {e}")
         return None
 
+@st.cache_data
+def get_model_options():
+    """Cache model options"""
+    return ["gemini-2.0-flash", "gemini-2.5-pro-preview-03-25", "gemini-2.5-flash-preview-04-17"]
+
 def main():
+    # Initialize RAG system with caching
     if 'rag_system' not in st.session_state:
-        st.session_state.rag_system = STARDocumentRAG(
-            db_path="./star_docs_db_chroma",
-            doc_dir="./star_docs"
-        )
+        with st.spinner("Initializing system..."):
+            st.session_state.rag_system = STARDocumentRAG(
+                db_path="./star_docs_db_chroma",
+                doc_dir="./star_docs"
+            )
+    
     if 'chat_history' not in st.session_state:
         st.session_state.chat_history = []
+
     st.title("⭐ STAR Detector Run Control AI Assistant")
     st.markdown("*Ask about the STAR detector run control system or any alarm response*")
+
+    # Sidebar configuration
     with st.sidebar:
         st.header("🔧 Configuration")
-        # Only show Google Gemini as the provider
-        llm_provider = st.selectbox(
-            "Select LLM Provider",
-            ["Google Gemini"]
-        )
-        st.session_state.llm_provider = llm_provider
-        available_models = ["gemini-2.0-flash", "gemini-2.5-pro-preview-03-25", "gemini-2.5-flash-preview-04-17"]
+        
+        # Model selection with caching
+        available_models = get_model_options()
         selected_model = st.selectbox(
             "Select Model",
             options=available_models,
-            index=available_models.index(st.session_state.get('selected_model', available_models[0] if available_models else None)) if available_models and st.session_state.get('selected_model') in available_models else (0 if available_models else None),
-            format_func=lambda x: x
+            index=0
         )
         st.session_state.selected_model = selected_model
-        api_keys = {}
-        # Only show Google Gemini API key input
-        st.markdown('[How to get your API key](https://makersuite.google.com/app/apikey){:target="_blank"}', unsafe_allow_html=True)
-        st.caption('1. Click the link above. 2. Sign in with your Google account. 3. Click "Create API key". 4. Copy and paste it below.')
-        api_keys['google_api_key'] = st.text_input(
-            "Google Gemini API Key", type="password",
-            value=st.session_state.get('google_api_key', ''),
-            help="Paste your API key here. Need help? Click the link above."
-        )
-        st.session_state.google_api_key = api_keys['google_api_key']
-        if api_keys['google_api_key']:
+
+        # API key input
+        st.markdown('[Get API key](https://makersuite.google.com/app/apikey)', unsafe_allow_html=True)
+        api_key = st.text_input("Google Gemini API Key", type="password")
+        st.session_state.google_api_key = api_key
+
+        # Validate API key only when provided
+        if api_key:
             try:
-                import os
-                os.environ["GOOGLE_API_KEY"] = api_keys['google_api_key']
-                from langchain_google_genai import ChatGoogleGenerativeAI
-                llm = ChatGoogleGenerativeAI(model="gemini-2.0-flash", temperature=0.3)
-                _ = llm.invoke(input="Hello")
-                st.success("Google Gemini API key is valid.")
+                test_client = get_llm_client("gemini-2.0-flash", 0.3, api_key)
+                test_client.invoke(input="Hello")
+                st.success("✅ API key valid")
             except Exception as e:
-                st.error(f"Google Gemini API key invalid or not working: {e}")
-        # Add temperature slider for LLM creativity
-        temperature = st.slider(
-            "LLM Temperature (higher = more creative, lower = more focused on manual)",
-            min_value=0.0, max_value=1.0, value=0.3, step=0.05
-        )
+                st.error(f"❌ Invalid API key: {e}")
+
+        # Temperature slider
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.3, 0.05)
         st.session_state.temperature = temperature
+
         st.divider()
+        
+        # Document management
         st.header("Document Management")
-        if st.button("Reload Documents from Directory (Clear & Re-ingest)"):
+        if st.button("🔄 Reload Documents"):
             st.session_state.rag_system.clear_database()
             st.session_state.rag_system.load_documents_from_directory()
             st.session_state.chat_history = []
             st.rerun()
-        st.subheader("Or Upload New Documents (for this session)")
-        uploaded_files = st.file_uploader(
-            "Upload additional documents (will be added to existing DB)",
-            accept_multiple_files=True,
-            type=['pdf', 'txt', 'md', 'docx', 'xlsx', 'html'],
-            help="Upload PDF, TXT, MD, DOCX, XLSX, or HTML files"
-        )
-        if uploaded_files and st.button("Process Uploaded Documents"):
-            with st.spinner("Processing uploaded documents..."):
-                st.warning("Upload functionality is not fully implemented in the backend `STARDocumentRAG` class yet. Please place documents in `./star_docs` and use 'Reload Documents'.")
-            st.rerun()
+
+        # Database info
         st.divider()
         st.header("Database Info")
         stats = st.session_state.rag_system.get_stats()
-        st.metric("Total Document Chunks", stats['total_chunks'])
-        if st.button("Clear All Documents from Database"):
+        st.metric("Total Chunks", stats['total_chunks'])
+        
+        if st.button("🗑️ Clear Database"):
             st.session_state.rag_system.clear_database()
             st.session_state.chat_history = []
             st.rerun()
+
+        # Search settings
         st.header("Search Settings")
-        num_results = st.slider("Number of results to retrieve", 1, 10, 5)
+        num_results = st.slider("Results to retrieve", 1, 10, 5)
         st.session_state.num_results = num_results
-    st.header("Use this app for basic level run control questions but DOUBLE CHECK with the manual")
-    current_api_keys = {
-        'google_api_key': st.session_state.get('google_api_key'),
-    }
-    provider_key_map = {
-        "Google Gemini": current_api_keys['google_api_key'],
-    }
-    selected_api_key = provider_key_map.get(st.session_state.llm_provider, "")
-    import os
-    if st.session_state.llm_provider == "Google Gemini" and selected_api_key:
-        os.environ["GOOGLE_API_KEY"] = selected_api_key
-    llm_client = None
-    if selected_api_key:
-        llm_client = ChatGoogleGenerativeAI(
-            model=st.session_state.selected_model,
-            temperature=st.session_state.temperature
-        )
-    else:
-        st.warning(f"⚠️ Please enter the API key for Google Gemini in the sidebar to start chatting.")
-    if 'rag_system' in st.session_state and st.session_state.rag_system.get_stats()['total_chunks'] == 0:
-        st.warning(
-            "⚠️ No documents processed yet. "
-            "Please place your documentation files (PDF, TXT, MD, DOCX, XLSX, HTML) "
-            "into the `./star_docs` directory in your project folder and then click "
-            "'Reload Documents from Directory' in the sidebar, or upload them manually."
-        )
-    user_query = st.chat_input("Ask me about the STAR detector run control system or any alarm response")
+
+    # Main chat interface
+    st.header("💬 Chat Interface")
+    
+    # Check if ready to chat
+    if not api_key:
+        st.warning("⚠️ Please enter your Google Gemini API key in the sidebar.")
+        return
+        
+    if st.session_state.rag_system.get_stats()['total_chunks'] == 0:
+        st.warning("⚠️ No documents loaded. Please add documents to `./star_docs` and reload.")
+        return
+
+    # Chat input
+    user_query = st.chat_input("Ask about STAR detector run control...")
+    
     if user_query:
         st.session_state.chat_history.append({"role": "user", "content": user_query})
-        if not llm_client:
-            st.session_state.chat_history.append({"role": "assistant", "content": "Cannot generate response: LLM client not initialized due to missing API key."})
-            st.rerun()
-            return
-        with st.spinner("Searching documentation..."):
+        
+        # Get LLM client
+        llm_client = get_llm_client(selected_model, temperature, api_key)
+        
+        # Search and generate response
+        with st.spinner("🔍 Searching..."):
             search_results = st.session_state.rag_system.search_documents(
-                user_query,
-                n_results=st.session_state.num_results
+                user_query, st.session_state.num_results
             )
+        
         if search_results and search_results['documents'] and search_results['documents'][0]:
-            context_chunks = []
-            for i, doc_content in enumerate(search_results['documents'][0]):
-                metadata = search_results['metadatas'][0][i]
-                context_chunks.append({
-                    'document': doc_content,
-                    'metadata': metadata
-                })
-            with st.spinner("Generating response..."):
-                response = generate_response(llm_client, user_query, context_chunks)
+            context_chunks = [
+                {'document': doc, 'metadata': meta}
+                for doc, meta in zip(search_results['documents'][0], search_results['metadatas'][0])
+            ]
+            
+            with st.spinner("🤖 Generating response..."):
+                response = generate_response_optimized(llm_client, user_query, context_chunks)
+            
             if response:
                 st.session_state.chat_history.append({"role": "assistant", "content": response})
         else:
             st.session_state.chat_history.append({
-                "role": "assistant",
-                "content": "I couldn't find relevant information in the uploaded documents. Please check if the documents contain information related to your query."
+                "role": "assistant", 
+                "content": "No relevant information found in the documents."
             })
+        
         st.rerun()
+
+    # Display chat history
     for message in st.session_state.chat_history:
         with st.chat_message(message["role"]):
             st.write(message["content"])
-    if 'search_results' in locals() and search_results and search_results.get('documents') and search_results['documents'][0]:
+
+    # Show retrieved documents if available
+    if 'search_results' in locals() and search_results and search_results.get('documents'):
         with st.expander("📄 Retrieved Documents", expanded=False):
-            for i, doc_content in enumerate(search_results['documents'][0]):
-                metadata = search_results['metadatas'][0][i]
+            for i, (doc, metadata) in enumerate(zip(
+                search_results['documents'][0], 
+                search_results['metadatas'][0]
+            )):
                 st.write(f"**Source:** {metadata.get('source_file', 'Unknown')}")
                 st.write(f"**Subsystem:** {metadata.get('subsystem', 'Unknown')}")
-                st.write(f"**Content Preview:** {doc_content[:300]}...")
-                st.divider()
-    elif 'search_results' in locals() and search_results and not search_results['documents'][0]:
-        with st.expander("📄 Retrieved Documents", expanded=False):
-            st.write("No documents were retrieved for the last query.")
-    st.sidebar.divider()
+                st.write(f"**Preview:** {doc[:200]}...")
+                if i < len(search_results['documents'][0]) - 1:
+                    st.divider()
 
 if __name__ == "__main__":
     main() 
